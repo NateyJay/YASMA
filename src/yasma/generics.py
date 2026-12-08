@@ -877,6 +877,34 @@ def samtools_faidx(locus=None, strand=None, genome_file=None):
 	return(out)
 
 
+_SIZE_KEY_TABLES = {}
+
+def size_key_table(min_size, max_size):
+	"""{size: [key_tuples]} for every size in [min_size, max_size], cached per range.
+
+	Same output as sizeClass.get_keys(), precomputed. Out-of-range sizes are
+	absent, so a lookup doubles as the range check.
+	"""
+
+	cache_key = (min_size, max_size)
+
+	if cache_key not in _SIZE_KEY_TABLES:
+		table = {}
+
+		for size in range(min_size, max_size + 1):
+			keys = {
+				(size,),
+				(size-1, size),
+				(size, size+1),
+				(size-2, size-1, size),
+				(size-1, size, size+1),
+				(size, size+1, size+2),
+			}
+			table[size] = [k for k in keys if min(k) >= min_size and max(k) <= max_size]
+
+		_SIZE_KEY_TABLES[cache_key] = table
+
+	return(_SIZE_KEY_TABLES[cache_key])
 
 class sizeClass():
 	def __init__(self, 
@@ -886,6 +914,7 @@ class sizeClass():
 
 		self.min_size=minmax[0]
 		self.max_size=minmax[1]
+		self.key_table = size_key_table(self.min_size, self.max_size)
 
 		self.depth = 0
 
@@ -894,20 +923,20 @@ class sizeClass():
 		if len(sizes) > 0:
 			self.update(sizes)
 
-	def get_keys(self, size):
-		keys = set()
+	# def get_keys(self, size):
+	# 	keys = set()
 
-		keys.add((size,))
+	# 	keys.add((size,))
 
-		keys.add((size-1, size+0,))
-		keys.add((size-0, size+1,))
+	# 	keys.add((size-1, size+0,))
+	# 	keys.add((size-0, size+1,))
 
-		keys.add((size-2, size-1, size+0,))
-		keys.add((size-1, size+0, size+1,))
-		keys.add((size-0, size+1, size+2,))
+	# 	keys.add((size-2, size-1, size+0,))
+	# 	keys.add((size-1, size+0, size+1,))
+	# 	keys.add((size-0, size+1, size+2,))
 
-		keys = [k for k in keys if min(k) >= self.min_size and max(k) <= self.max_size]
-		return(keys)
+	# 	keys = [k for k in keys if min(k) >= self.min_size and max(k) <= self.max_size]
+	# 	return(keys)
 
 
 
@@ -919,6 +948,7 @@ class sizeClass():
 		if not sizes:
 			return
 
+
 		if type(sizes) == int:
 			sizes = [sizes]
 
@@ -927,8 +957,10 @@ class sizeClass():
 
 			if self.min_size <= size <= self.max_size:
 
+				keys = self.key_table.get(size)
+
 				self.depth += 1
-				self.size_c.update(self.get_keys(size))
+				self.size_c.update(keys)
 
 				# for mer in [1,2,3]:
 				# 	self.size_d[mer].update(self.size_key_d[mer][size])
@@ -942,15 +974,15 @@ class sizeClass():
 		self.size_1_key, self.size_2_key, self.size_3_key = None, None, None
 
 		for key, depth in mc:
-			key = "_".join(list(map(str, key)))
+			n = len(key)
 
-			if self.size_1_depth == 0 and len(key) == 1:
+			if self.size_1_depth == 0 and n == 1:
 				self.size_1_key, self.size_1_depth = key, depth
 
-			if self.size_2_depth == 0 and len(key) == 2:
+			if self.size_2_depth == 0 and n == 2:
 				self.size_2_key, self.size_2_depth = key, depth
 
-			if self.size_3_depth == 0 and len(key) == 3:
+			if self.size_3_depth == 0 and n == 3:
 				self.size_3_key, self.size_3_depth = key, depth
 
 			if self.size_1_depth * self.size_2_depth * self.size_3_depth > 0:
@@ -1011,13 +1043,12 @@ class sizeClass():
 		# print(self.sizecall)
 		# print(other.sizecall)
 
-
 		scall = set(self.sizecall)
 		ocall = set(other.sizecall)
 
-
 		def expand_call(call):
 			## this treats 3n sizes as N's also. For strawpolling for locus custruction, this is thought to help with locus contiguity
+
 			if len(call) == 3:
 				call.add("N")
 				return(call)
@@ -1025,13 +1056,23 @@ class sizeClass():
 			if "N" in call:
 				return(call)
 
-			call.add(min(call)-1)
-			call.add(max(call)+1)
+			try:
+
+				call.add(min(call)-1)
+				call.add(max(call)+1)
+
+			except TypeError:
+				print("TYPERROR")
+				print(self.size_c)
+				print(other.size_c)
+				sys.exit()
 
 			return(call)
 
 
+		# print('scall')
 		scall = expand_call(scall)
+		# print('ocall')
 		ocall = expand_call(ocall)
 
 
@@ -1107,14 +1148,14 @@ class sizeClass():
  
 		sizes, counts = self.size_counts()
 		depth = sum(counts)
- 
-		self.boot_sizecall   = self.strict_call(sizes, counts)
+
+		self.boot_sizecall = self.strict_call(sizes, counts) or tuple("N")
 		self.boot_confidence = None
 
+		bs_sizecall = "_".join(map(str, self.boot_sizecall))
 
- 
 		if depth < min_depth:
-			return("_".join(self.boot_sizecall), self.boot_confidence, "low_depth", "N")
+			return(bs_sizecall, None, "low_depth", "N")
  
 		rng      = np.random.default_rng(seed)
 		n_draw   = max(1, round(depth * boot_fraction))
@@ -1129,15 +1170,13 @@ class sizeClass():
  
 		self.boot_confidence = agree / n_reps
 
-		if self.boot_confidence < 0.9:
-			flags = "low_conf"
-			df_sizecall = "N"
+		if self.boot_confidence < min_conf:
+			flags, df_sizecall = "low_conf", "N"
 		else:
-			flags = ""
-			df_sizecall = "_".join(self.boot_sizecall)
+			flags, df_sizecall = "", bs_sizecall
 
-		return("_".join(self.boot_sizecall), self.boot_confidence, flags, df_sizecall)
-		# return(self.boot_sizecall, self.boot_confidence)
+		return(bs_sizecall, self.boot_confidence, flags, df_sizecall)
+
 
 class assessClass():
 	'''produces a line assessment of a locus, similar to ShortStack3'''
@@ -1146,13 +1185,15 @@ class assessClass():
 
 		self.header =  ['Locus','Name','Length','Reads','RPM']
 		self.header += ['UniqueReads','FracTop','Strand','MajorRNA','MajorRNAReads','Complexity']
-		self.header += ['Gap', 'skew', 'size_1n','size_1n_depth', 'size_2n','size_2n_depth', 'size_3n','size_3n_depth', 'sizecall', "bs_sizecall", "bs_confidence", "bs_flag", "df_sizecall"]
+		self.header += ['Gap', 'skew', 'size_1n','size_1n_depth', 'size_2n','size_2n_depth', 'size_3n','size_3n_depth', 'sizecall', "bs_sizecall", "bs_confidence", "bs_flag", "df_sizecall", "pos_q1", "pos_median", "pos_q3", "pos_summit", 'summit_depth']
 
 
 
-	def format(self, locus, seq_c, strand_c, sizecall, aligned_depth, last_stop, project, annotation):
+	def format(self, locus, seq_c, strand_c, sizecall, summit_stats, aligned_depth, last_stop, project, annotation):
 
 		name, chrom, start, stop = locus
+
+		pos_q1, pos_median, pos_q3, pos_summit, summit_depth = summit_stats
 
 
 		### Basic information
@@ -1171,7 +1212,10 @@ class assessClass():
 						'NA', 'NA',
 						'NA', 'NA',
 						'NA', 'NA',
-						'NA', "NA", "NA", "NA", "NA" # bs_sc, conf, flags, df_sizecall
+						'NA', 
+						"NA", "NA", "NA", "NA",       # bs_sc, conf, flags, df_sizecall
+						'NA', 'NA', 'NA', 'NA', 'NA'  # pos_q1, pos_median, pos_q3, pos_summit, summit_depth
+
 			]
 
 			return(result_line, gff_line)
@@ -1225,7 +1269,8 @@ class assessClass():
 			sizecall.size_2_key, sizecall.size_2_depth,
 			sizecall.size_3_key, sizecall.size_3_depth,
 			sizecall,
-			bs_sizecall, bs_confidence, bs_flag, df_sizecall
+			bs_sizecall, bs_confidence, bs_flag, df_sizecall,
+			pos_q1, pos_median, pos_q3, pos_summit, summit_depth
 		]
 
 
@@ -1238,8 +1283,14 @@ class assessClass():
 			start = 1
 		gff_line = [
 			chrom, 'yasma_locus',feature_type, start, stop, '.', strand, '.',
-			f'ID={name};project={project};annotation={annotation};sizecall={sizecall};bsSizecall={bs_sizecall};bsConfidence{bs_confidence}bsFlag={bs_flag};dfSizecall={df_sizecall};depth={depth};rpm={rpm};fracTop={frac_top};complexity={complexity};skew={skew};majorRNA={major_rna}'
+			f'ID={name};project={project};annotation={annotation};sizecall={sizecall};bsSizecall={bs_sizecall};bsConfidence={bs_confidence};bsFlag={bs_flag};dfSizecall={df_sizecall};depth={depth};rpm={rpm};fracTop={frac_top};complexity={complexity};skew={skew};majorRNA={major_rna}'
 		]
+
+		gff_line[8] += f";pos_q1={pos_q1}"
+		gff_line[8] += f";pos_median={pos_median}"
+		gff_line[8] += f";pos_q3={pos_q3}"
+		gff_line[8] += f";pos_summit={pos_summit}"
+		gff_line[8] += f";summit_depth={summit_depth}"
 
 
 		return(result_line, gff_line)

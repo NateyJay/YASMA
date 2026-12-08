@@ -645,7 +645,7 @@ def tradeoff(**params):
 	print()
 	print(f" {len(chromosomes)} chromosomes/scaffolds/contigs")
 	print(f" {genome_length:,} bp total")
-	print(f" {aligned_read_count:,} reads")
+	print(f" {aligned_read_count:,} unfiltered aligned reads")
 	print()
 
 	stat_d['chromosomes'] = len(chromosomes)
@@ -856,7 +856,7 @@ def tradeoff(**params):
 					kernel = np.concatenate(
 						(np.array([kernel[0]] * half_ker_window), 
 							kernel, 
-							np.array([kernel[0]] * (half_ker_window-1))), 
+							np.array([kernel[-1]] * (half_ker_window-1))), 
 						axis=0)
 					# print(kernel.shape, "<- padded")
 
@@ -1053,11 +1053,12 @@ def tradeoff(**params):
 
 		clock['knee_finding'] += ec.seconds()
 
-		return(pos_d, pos_size_d, out, readp_thresholds, genp_thresholds, ker_d)
+		return(pos_d, pos_size_d, out, readp_thresholds, genp_thresholds, ker_d, aligned_read_count)
 
 
-	pos_d, pos_size_d, threshold_stats, readp_thresholds, genp_thresholds, ker_d = get_kernel_coverage()
+	pos_d, pos_size_d, threshold_stats, readp_thresholds, genp_thresholds, ker_d, filtered_aligned_read_count = get_kernel_coverage()
 
+	stat_d['filtered_aligned_reads'] = filtered_aligned_read_count
 
 
 
@@ -1224,7 +1225,7 @@ This could be caused by a couple factors:
 		total_annotated_reads += np.sum(pos_d[chrom][start:(stop+1),])
 
 	# print(total_annotated_reads)
-	print(f"    {total_annotated_reads:,} reads ({ round(total_annotated_reads / aligned_read_count *100,1) }%) in regions")
+	print(f"    {total_annotated_reads:,} reads ({ round(total_annotated_reads / filtered_aligned_read_count *100,1) }%) in regions")
 	print(f"        expected: {round(100*read_score,1)}%")
 
 
@@ -1291,15 +1292,16 @@ This could be caused by a couple factors:
 
 			try:
 				self.frac_top = self.strands['+'] / sum(self.strands.values())
-			except ZeroDivisionError:
-				print(self.region)
 
-				sys.exit("ZeroDivisionError - regions")
+			except ZeroDivisionError:
+				print(region)
+
+				sys.exit("FATAL: ZeroDivisionError - regions")
 
 			except FloatingPointError:
-				print(self.region)
+				print(region)
 				print(p)
-				sys.exit("FloatingPointError - regions")
+				sys.exit("FATAL: FloatingPointError - regions")
 
 
 			self.r_depth = sum(self.strands.values())
@@ -1442,17 +1444,17 @@ This could be caused by a couple factors:
 
 
 
-			# print()
-			# print(chrom, ":", window_start, "-", window_end, sep='')
-			# print(w_strands)
-			# print(w_sizes)
-			# input()
+				# print()
+				# print(chrom, ":", window_start, "-", window_end, sep='')
+				# print(w_strands)
+				# print(w_sizes)
+				# input()
 
-			if expand: 
-				## trimming doesnt worry about hitting other loci
-				if w in claim_d[chrom] and claim_d[chrom][w] != name:
-					# print('claim break')
-					return(False, ['claim'])
+				if expand: 
+					## trimming doesnt worry about hitting other loci
+					if w in claim_d[chrom] and claim_d[chrom][w] != self.locus_name:
+						# print('claim break')
+						return(False, ['claim'])
 
 			try:
 				w_fractop = w_strands['+'] / sum(w_strands.values())
@@ -1616,8 +1618,8 @@ This could be caused by a couple factors:
 
 
 	print(f"    {revised_genomic_space:,} genomic nt ({round(revised_genomic_space/genome_length *100,1)}%) in revised regions")
-	print(f"    {total_revised_reads:,} reads ({round(total_revised_reads/aligned_read_count *100,1)}%) in revised regions")
-	diff = round(total_revised_reads/aligned_read_count *100,1) - round(total_annotated_reads/aligned_read_count *100,1)
+	print(f"    {total_revised_reads:,} reads ({round(total_revised_reads/filtered_aligned_read_count *100,1)}%) in revised regions")
+	diff = round(total_revised_reads/filtered_aligned_read_count *100,1) - round(total_annotated_reads/filtered_aligned_read_count *100,1)
 	print(f"      +{round(diff,2)}% over unrevised regions")
 
 
@@ -1744,19 +1746,53 @@ This could be caused by a couple factors:
 
 
 	locus_name_i = 0
-	all_loci = []
+	# all_loci = []
+
+	def read_pos_quantiles(chrom, start, stop, quantiles=(0.25, 0.5, 0.75), smooth_window=21):
+		"""Positional quantiles, summit and local peak height of read midpoints over [start, stop].
+
+		Reads are binned at their footprint midpoint, matching the convention used
+		to fill pos_d and therefore the coverage and kernel tracks. summit and the
+		quantiles are absolute genomic coordinates; peak is a read count.
+		"""
+
+		raw   = np.sum(pos_d[chrom][start:stop+1, ...], axis=(1,2,3))
+		total = int(raw.sum())
+
+		if total == 0:
+			return(None, None, [None] * len(quantiles))
+
+		smooth = np.convolve(raw.astype('float32'), np.ones(smooth_window, dtype='float32'), mode='same')
+
+		i      = int(np.argmax(smooth))
+		summit = start + i
+		peak   = int(smooth[i])
+
+		cum = np.cumsum(raw)
+		qs  = [start + int(np.searchsorted(cum, total * q, side='left')) for q in quantiles]
+
+		return(summit, peak, qs)
 
 	def get_region_stats(chrom, start, stop):
 
 		size= sizeClass(minmax=read_minmax)
 
+
 		for w in range(start, stop):
+			# print(w, pos_size_d[chrom][w])
 			size.update(pos_size_d[chrom][w])
+
+		# print(size)
+		# print(size.size_c.most_common(1))
 
 		strand = Counter()
 		p = np.sum(pos_d[chrom][start: stop, ...], axis=(0,1,2))
 		strand['+'] = int(p[0])
 		strand['-'] = int(p[1])
+
+
+		# print(p)
+		# input()
 
 		return(size, strand)
 
@@ -1806,7 +1842,8 @@ This could be caused by a couple factors:
 			next_start, next_stop = next_region[2:]
 			betw_start, betw_stop = curr_stop + 1, next_start - 1
 
-			sizecall_d[betw_name], strand_d[betw_name] = get_region_stats(chrom, next_start, next_stop)
+
+			sizecall_d[betw_name], strand_d[betw_name] = get_region_stats(chrom, betw_start, betw_stop)
 
 
 
@@ -1827,6 +1864,9 @@ This could be caused by a couple factors:
 			dist_test = next_start - curr_stop <= params['merge_dist']
 			print(f'   {curr_stop} ~ {next_start} -> {dist_test}', file=merf)
 
+			# print(sizecall_d[curr_name])
+			# print(sizecall_d[next_name])
+
 			size_test = sizecall_d[curr_name] == sizecall_d[next_name]
 			print(f'   {sizecall_d[curr_name]} -> {sizecall_d[next_name]} ? {size_test}', file=merf)
 
@@ -1841,7 +1881,7 @@ This could be caused by a couple factors:
 			return size_test and frac_test and dist_test
 
 		def do_merge(curr_name, betw_name, next_name):
-			strands = strand_d[curr_name] + strand_d[next_name] + strand_d[betw_name]
+			strands = strand_d[curr_name]   + strand_d[next_name]   + strand_d[betw_name]
 			sizes   = sizecall_d[curr_name] + sizecall_d[next_name] + sizecall_d[betw_name]
 
 			return(strands, sizes)
@@ -1862,13 +1902,13 @@ This could be caused by a couple factors:
 
 
 		else:
-			curr_name = regions[i][0].replace("region_", "r")
-			betw_name = regions[i][0].replace("region_", "a")
-			next_name = regions[i+1][0].replace("region_", "r")
-			next_start = regions[i][2]
+			curr_name  = regions[i][0].replace("region_", "r")
+			betw_name  = regions[i][0].replace("region_", "a")
+			next_name  = regions[i+1][0].replace("region_", "r")
+			next_start = regions[i+1][2]
 
-			loc_start = regions[i][2]
-			loc_stop  = regions[i][3]
+			loc_start  = regions[i][2]
+			loc_stop   = regions[i][3]
 
 			loci = []
 			
@@ -1929,7 +1969,7 @@ This could be caused by a couple factors:
 
 				# sleep(0.05)
 
-			all_loci += loci
+		# all_loci += loci
 			# continue
 
 			# print()
@@ -1970,14 +2010,13 @@ This could be caused by a couple factors:
 
 
 
-			stat_d['locus_space'] += stop - start
-
 			seq = Counter()
 
 			ec = elapsedClass()
 
 			size, strand = get_region_stats(chrom, start, stop)
 			size.get()
+			summit, peak, (q1, q2, q3) = read_pos_quantiles(chrom, start, stop)
 
 			# aligned_read_count = 0
 			for read in bamf.fetch(contig=chrom, start=start, stop=stop):
@@ -1985,6 +2024,10 @@ This could be caused by a couple factors:
 
 				if read.is_unmapped:
 					continue
+
+				if not read.has_tag("RG"):
+					sys.exit(f"FATAL: samline does not contain the required RG (readgroup) tag. This is produced automatically by YASMA-align and some other tools (ShortStack). A raw bam from bowtie or other tools are not suitable as they lack library and condition information used by yasma to annotate.\n\n{str(read)}")
+
 
 				lib = read.get_tag("RG")
 				if lib not in annotation_libraries:
@@ -2013,11 +2056,11 @@ This could be caused by a couple factors:
 					skew += val
 			skew = skew / sum(seq.values())
 			abd_dens = sum(seq.values()) / (stop-start) * 1000
-			rpm      = sum(seq.values()) / aligned_read_count * 1000000
+			rpm      = sum(seq.values()) / filtered_aligned_read_count * 1000000
 
 			pass_complexity  = complexity >= params['min_complexity']
 			pass_skew        = skew <= params['max_skew']
-			pass_skeq_ignore = size.size_1_key != None and size.size_1_key[0] in skew_ignore_range
+			pass_skeq_ignore = 'N' not in size.sizecall and any(s in skew_ignore_range for s in size.sizecall)
 			pass_abd         = sum(seq.values()) >= params['min_abundance']
 			pass_abd_dens    = abd_dens >= params['min_abundance_density']
 			pass_size        = bad_sizes.isdisjoint(size.sizecall)
@@ -2072,8 +2115,9 @@ This could be caused by a couple factors:
 			# print(f"{length} ({annotated_space})\t{abd} ({annotated_reads})")
 			# print()
 
+			summit_stats = (q1, q2, q3, summit, peak)
 			ec = elapsedClass()
-			results_line, gff_line = assessClass().format(locus, seq, strand, size, aligned_read_count, last_stop, project_name, annotation_name)
+			results_line, gff_line = assessClass().format(locus, seq, strand, size, summit_stats, filtered_aligned_read_count, last_stop, project_name, annotation_name)
 
 			last_stop = stop
 
@@ -2118,7 +2162,7 @@ This could be caused by a couple factors:
 	print()
 	print(f"final annotation metrics:")
 	print(f"  {annotated_space:,} genomic nt ({round(annotated_space / genome_length * 100, 1)}%) in loci")
-	print(f"  {annotated_reads:,} reads ({round(annotated_reads / aligned_read_count * 100, 1)}%) in loci")
+	print(f"  {annotated_reads:,} reads ({round(annotated_reads / filtered_aligned_read_count * 100, 1)}%) in loci")
 	print()
 
 
