@@ -151,6 +151,10 @@ def align(**params):
 
 	bowtie_build_index = genome_file.with_suffix(".rev.1.ebwt")
 
+	# genomes over 4 billion nt get a large index (.ebwtl). Bowtie uses it if there is no .1.ebwt
+	if genome_file.with_suffix(".1.ebwtl").is_file() and not genome_file.with_suffix(".1.ebwt").is_file():
+		bowtie_build_index = genome_file.with_suffix(".rev.1.ebwtl")
+
 	print("checking for bowtie1 indicies...")
 	if not bowtie_build_index.is_file():
 		call = ['bowtie-build', '--offrate', str(offrate), genome_file, genome_file.with_suffix('')]
